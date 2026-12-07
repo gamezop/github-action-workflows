@@ -1,6 +1,11 @@
 on:
   workflow_call:
     inputs:
+      compose_via_ecr:
+        description: "Pull compose images through the Bahrain ECR cache instead of a Docker Hub login (PLAT-2788). The caller's job needs `permissions: id-token: write`."
+        type: boolean
+        required: false
+        default: false
       test_docker_compose_path:
         required: false
         type: string
@@ -17,9 +22,9 @@ on:
         default: "26.0"
     secrets:
       DOCKER_HUB_USERNAME:
-        required: true
+        required: false
       DOCKER_HUB_ACCESS_TOKEN:
-        required: true
+        required: false
       GITHUB_ACCESS_TOKEN:
         required: false
 
@@ -33,8 +38,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v3
+      - name: Compose images via ECR
+        if: ${{ inputs.test_docker_compose_path != '' && inputs.compose_via_ecr }}
+        uses: gamezop/workflows/.github/actions/ecr-compose-images@d8d7871cc3238debd335203487cfddc2df9f58d2 # PLAT-2788 #30
+        with:
+          compose_file: ${{ inputs.test_docker_compose_path }}
       - name: Log in to Docker Hub
-        if: ${{ inputs.test_docker_compose_path != '' }}
+        if: ${{ inputs.test_docker_compose_path != '' && !inputs.compose_via_ecr }}
         uses: docker/login-action@v2
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}

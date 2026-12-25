@@ -1,6 +1,11 @@
 on:
   workflow_call:
     inputs:
+      dependency_cache_pilot:
+        description: "Use the locked Mix dependency cache and bounded ECR pulls for single-app projects."
+        type: boolean
+        required: false
+        default: false
       compose_via_ecr:
         description: "Pull compose images through the Bahrain ECR cache instead of a Docker Hub login (PLAT-2788). The caller's job needs `permissions: id-token: write`."
         type: boolean
@@ -39,10 +44,16 @@ jobs:
     steps:
       - uses: actions/checkout@v3
       - name: Compose images via ECR
-        if: ${{ inputs.test_docker_compose_path != '' && inputs.compose_via_ecr }}
+        if: ${{ inputs.test_docker_compose_path != '' && inputs.compose_via_ecr && !inputs.dependency_cache_pilot }}
         uses: gamezop/workflows/.github/actions/ecr-compose-images@d8d7871cc3238debd335203487cfddc2df9f58d2 # PLAT-2788 #30
         with:
           compose_file: ${{ inputs.test_docker_compose_path }}
+      - name: Pull Compose images in parallel via ECR
+        if: ${{ inputs.test_docker_compose_path != '' && inputs.compose_via_ecr && inputs.dependency_cache_pilot }}
+        uses: gamezop/workflows/.github/actions/ecr-compose-images@cf68e3c3488ff31796b5245f1734d3a4fb693a9c # PLAT-2964 #32
+        with:
+          compose_file: ${{ inputs.test_docker_compose_path }}
+          max_parallel: "3"
       - name: Log in to Docker Hub
         if: ${{ inputs.test_docker_compose_path != '' && !inputs.compose_via_ecr }}
         uses: docker/login-action@v2
@@ -55,36 +66,90 @@ jobs:
           docker compose -f "${{ inputs.test_docker_compose_path }}" up -d --build
         shell: bash
       - name: Set up Elixir
+        id: beam
         uses: erlef/setup-beam@v1
         with:
           elixir-version: ${{ inputs.elixir_version }} # Define the elixir version [required]
           otp-version: ${{ inputs.otp_version }} # Define the OTP version [required]
           # experimental-otp: true
       - name: Retrieve Mix dependencies Cache
+        if: ${{ !inputs.dependency_cache_pilot }}
         uses: actions/cache@v3
         id: mix-cache
         with:
           path: deps
           key: $MIX_ENV-${{ runner.os }}-${{ matrix.otp }}-${{ matrix.elixir }}-mix-${{ hashFiles(format('{0}{1}', github.workspace, '/mix.lock')) }}-${{ hashFiles(format('{0}{1}', github.workspace, '/config/test.exs')) }}-v8
       - name: Retrieve Mix build Cache
+        if: ${{ !inputs.dependency_cache_pilot }}
         uses: actions/cache@v3
         id: build-cache
         with:
           path: _build/test/
           key: $MIX_ENV-${{ runner.os }}-${{ matrix.otp }}-${{ matrix.elixir }}-build-${{ hashFiles(format('{0}{1}', github.workspace, '/mix.lock')) }}-${{ hashFiles(format('{0}{1}', github.workspace, '/config/test.exs')) }}-v8
       - name: Get dependencies
-        if: steps.mix-cache.outputs.cache-hit != 'true'
+        if: ${{ !inputs.dependency_cache_pilot && steps.mix-cache.outputs.cache-hit != 'true' }}
         run: |
           mix local.rebar --force
           mix local.hex --force
           mix deps.get
       - name: Install dependencies
-        if: steps.build-cache.outputs.cache-hit != 'true'
+        if: ${{ !inputs.dependency_cache_pilot && steps.build-cache.outputs.cache-hit != 'true' }}
         run: |
           mix deps.compile
       - name: Reconcile deps
+        if: ${{ !inputs.dependency_cache_pilot }}
         run: |
           mix deps.get
+      # Keep the pilot namespace separate from the legacy whole-application cache.
+      # Only branch pushes may read/write. GitHub isolates branches and permits
+      # fallback to the same exact key on the default branch.
+      - name: Identify locked Mix build inputs
+        id: identity
+        if: >-
+          inputs.dependency_cache_pilot && github.event_name == 'push' &&
+          github.ref_type == 'branch' && github.actor != 'dependabot[bot]'
+        shell: bash
+        env:
+          OS: ${{ runner.os }}
+          ARCH: ${{ runner.arch }}
+          OTP: ${{ steps.beam.outputs.otp-version }}
+          ELIXIR: ${{ steps.beam.outputs.elixir-version }}
+        run: |
+          git ls-files --error-unmatch mix.exs mix.lock >/dev/null
+          # Include tracked filenames and blobs, excluding the runtime-only file.
+          inputs=$(git ls-files --stage -z -- mix.exs mix.lock config/ ':!config/runtime.exs' | sha256sum)
+          echo "key=mix-deps-v1-${OS}-${ARCH}-${ImageOS:?}-${OTP:?}-${ELIXIR:?}-${MIX_ENV}-${inputs%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore compiled Mix dependencies
+        id: restore
+        if: steps.identity.outputs.key != ''
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: ${{ steps.identity.outputs.key }}
+          path: |
+            deps
+            _build/test
+      - name: Verify and compile locked Mix dependencies
+        if: inputs.dependency_cache_pilot
+        shell: bash
+        env:
+          CACHE_STATUS: ${{ steps.identity.outputs.key == '' && 'bypass' || steps.restore.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
+        run: |
+          SECONDS=0
+          mix deps.get --check-locked
+          fetch=$SECONDS
+          SECONDS=0
+          mix deps.loadpaths
+          echo "Mix dependency cache: $CACHE_STATUS. Fetch: ${fetch}s. Check and compile: ${SECONDS}s." >> "$GITHUB_STEP_SUMMARY"
+      # Save before format, Credo or tests can compile the application. Keep
+      # native dependencies' generated files together with the build tree.
+      - name: Save compiled Mix dependencies
+        if: steps.identity.outputs.key != '' && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: ${{ steps.identity.outputs.key }}
+          path: |
+            deps
+            _build/test
       - name: Check Formatting
         run: mix format --check-formatted
       - name: Check Credo

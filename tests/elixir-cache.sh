@@ -11,7 +11,7 @@ trap 'rm -rf "$scratch"' EXIT
 export MIX_ENV=test OS=Linux ARCH=X64 ImageOS=ubuntu24 OTP=27 ELIXIR=1.17
 export GITHUB_OUTPUT="$scratch/key" GITHUB_STEP_SUMMARY="$scratch/summary"
 export MIX_HOME="$scratch/mix" HEX_HOME="$scratch/hex"
-mkdir -p "$scratch/probe/lib" "$scratch/app/config" "$scratch/app/test"
+mkdir -p "$scratch/probe/lib" "$scratch/app/config" "$scratch/app/test" "$scratch/app/lib"
 cd "$scratch/probe"
 git init -q
 cat >mix.exs <<'EX'
@@ -39,13 +39,19 @@ end
 EX
 echo 'import Config' >config/config.exs
 echo 'import Config' >config/runtime.exs
+echo 'defmodule Fixture do
+  def value, do: Probe.value()
+end' >lib/fixture.ex
 echo 'ExUnit.start()' >test/test_helper.exs
 echo 'defmodule FixtureTest do
   use ExUnit.Case
-  test "fresh test execution", do: assert(Probe.value() == 42)
+  test "fresh test execution", do: assert(Fixture.value() == 42)
 end' >test/fixture_test.exs
+# Generate a lockfile, then remove the seeded dependency from the checkout.
 mix deps.get
-git add mix.exs mix.lock config test
+mv deps "$scratch/seed-deps"
+if [[ -d _build ]]; then mv _build "$scratch/seed-build"; fi
+git add mix.exs mix.lock config test lib
 
 key() {
   bash -euo pipefail -c "$identity"
@@ -61,11 +67,18 @@ grep -q PROBE_COMPILED "$scratch/cold"
 tar -cf "$scratch/cache.tar" deps _build/test
 mix test
 
-# Simulate a fresh checkout with a runtime change and an exact cache restore.
+# Simulate a fresh checkout with runtime and app edits and an exact restore.
 mv deps "$scratch/old-deps"
 mv _build "$scratch/old-build"
 echo 'config :fixture, refresh: true' >> config/runtime.exs
-git add config
+echo 'defmodule Fixture do
+  def value, do: Probe.value() + 1
+end' >lib/fixture.ex
+echo 'defmodule FixtureTest do
+  use ExUnit.Case
+  test "edited code executes", do: assert(Fixture.value() == 43)
+end' >test/fixture_test.exs
+git add config lib test
 [[ "$(key)" == "$cold" ]]
 tar -xf "$scratch/cache.tar"
 CACHE_STATUS=hit bash -euo pipefail -c "$verify" | tee "$scratch/hit"

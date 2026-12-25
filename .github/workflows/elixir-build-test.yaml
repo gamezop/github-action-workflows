@@ -134,10 +134,12 @@ jobs:
         env:
           CACHE_STATUS: ${{ steps.identity.outputs.key == '' && 'bypass' || steps.restore.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
         run: |
+          SECONDS=0
           mix deps.get --check-locked
+          fetch=$SECONDS
           SECONDS=0
           mix deps.loadpaths
-          echo "Mix dependency cache: $CACHE_STATUS. Check and compile: ${SECONDS}s." >> "$GITHUB_STEP_SUMMARY"
+          echo "Mix dependency cache: $CACHE_STATUS. Fetch: ${fetch}s. Check and compile: ${SECONDS}s." >> "$GITHUB_STEP_SUMMARY"
       # Save before format, Credo or tests can compile the application. Keep
       # native dependencies' generated files together with the build tree.
       - name: Save compiled Mix dependencies

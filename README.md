@@ -49,7 +49,7 @@ On a miss, the workflow stores `deps` and `_build/test` together after Mix
 checks the lock and compiles dependencies, before application compilation.
 Every run checks the lock, loads dependencies, runs formatting, Credo and
 tests, and respects the existing coverage setting. Compare job summaries
-for hit, miss or bypass and the time spent checking and compiling dependencies.
+for hit, miss or bypass and separate fetch and dependency compile times.
 Compare Compose pull times and total job times separately.
 
 Run `tests/elixir-cache.sh` with Bash, Git, yq v4, sha256sum, tar and the
